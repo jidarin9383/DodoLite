@@ -1,3 +1,22 @@
+# DodoLite
+
+DodoLite is a lightweight macOS menu bar fork of [DodoShot](https://github.com/DodoApps/dodoshot). It reuses the upstream screenshot model and app icon. The original DodoShot documentation follows below.
+
+Press **Option + Shift + 4** or choose the capture command from the menu bar. Click the preview to copy, or choose Edit to draw opaque mosaic masks or apply Gaussian blur. Use opaque masks for sensitive information. Settings control the shortcut, preview corner and launch at login. Disable any conflicting macOS shortcut before recording a replacement.
+
+## Build DodoLite
+
+On macOS with Xcode installed, create a local code signing identity named `DodoLite Local Signing` in Keychain Access. Keep the same identity across updates. The build rejects missing or ambiguous identities. Never commit private keys.
+
+```sh
+bash Lite/build.sh
+open build/DodoLite.app
+```
+
+For regular use, copy the app to `~/Applications` and grant Screen Recording access to that copy. The Xcode project builds the original DodoShot app.
+
+---
+
 <p align="center">
   <img src="icon.png" alt="DodoShot Logo" width="120" height="120">
 </p>
