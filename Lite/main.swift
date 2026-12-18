@@ -2,6 +2,7 @@ import SwiftUI
 import Carbon
 import CoreImage
 import ServiceManagement
+import UniformTypeIdentifiers
 
 func selection(_ first: CGPoint, _ last: CGPoint, in size: CGSize) -> CGRect {
     let bounds = CGRect(origin: .zero, size: size)
@@ -20,6 +21,127 @@ enum Effect: String {
 struct Mark {
     let rect: CGRect
     let effect: Effect
+}
+
+enum Tool: String {
+    case mosaic = "马赛克"
+    case blur = "模糊"
+    case box = "框选"
+    case pen = "画笔"
+}
+
+struct InkColor: Equatable {
+    let name: String
+    let red, green, blue: CGFloat
+    var color: Color { Color(red: red, green: green, blue: blue) }
+    var cg: CGColor { CGColor(srgbRed: red, green: green, blue: blue, alpha: 1) }
+}
+
+let inkColors = [
+    InkColor(name: "red", red: 0.94, green: 0.27, blue: 0.27),
+    InkColor(name: "orange", red: 0.98, green: 0.55, blue: 0.18),
+    InkColor(name: "yellow", red: 0.98, green: 0.80, blue: 0.18),
+    InkColor(name: "green", red: 0.20, green: 0.72, blue: 0.40),
+    InkColor(name: "blue", red: 0.24, green: 0.50, blue: 0.96),
+    InkColor(name: "white", red: 1, green: 1, blue: 1)
+]
+
+func inkColor(_ name: String) -> InkColor {
+    inkColors.first { $0.name == name } ?? inkColors[0]
+}
+
+func inkLineWidth(_ span: CGFloat) -> CGFloat { max(2, span * 0.0045) }
+
+struct BoxMark {
+    let rect: CGRect
+    let color: InkColor
+}
+
+struct PenMark {
+    let points: [CGPoint]
+    let color: InkColor
+}
+
+enum Action {
+    case mask(Mark)
+    case box(BoxMark)
+    case pen(PenMark)
+}
+
+func bitmap(_ image: CGImage) -> CGContext? {
+    let space = image.colorSpace?.model == .rgb ? image.colorSpace! : CGColorSpaceCreateDeviceRGB()
+    return CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+        bytesPerRow: 0, space: space,
+        bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue)
+}
+
+func imageRect(_ rect: CGRect, width: Int, height: Int) -> CGRect {
+    let pixel = CGSize(width: width, height: height)
+    let top = CGRect(x: rect.minX * pixel.width, y: rect.minY * pixel.height,
+                     width: rect.width * pixel.width, height: rect.height * pixel.height)
+    return CGRect(x: top.minX, y: pixel.height - top.maxY, width: top.width, height: top.height)
+}
+
+func imagePoint(_ point: CGPoint, width: Int, height: Int) -> CGPoint {
+    CGPoint(x: point.x * CGFloat(width), y: (1 - point.y) * CGFloat(height))
+}
+
+func burned(_ image: CGImage, _ action: Action) -> CGImage? {
+    guard let context = bitmap(image) else { return nil }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    context.setLineCap(.round)
+    context.setLineJoin(.round)
+    let line = inkLineWidth(CGFloat(image.width))
+    switch action {
+    case .box(let mark):
+        context.setStrokeColor(mark.color.cg)
+        context.setLineWidth(line)
+        var rect = imageRect(mark.rect, width: image.width, height: image.height)
+        if rect.width > line, rect.height > line { rect = rect.insetBy(dx: line / 2, dy: line / 2) }
+        context.stroke(rect)
+    case .pen(let mark):
+        context.setFillColor(mark.color.cg)
+        context.setStrokeColor(mark.color.cg)
+        context.setLineWidth(line)
+        guard let first = mark.points.first else { return image }
+        if mark.points.count == 1 {
+            let point = imagePoint(first, width: image.width, height: image.height)
+            context.fillEllipse(in: CGRect(x: point.x - line / 2, y: point.y - line / 2, width: line, height: line))
+        } else {
+            context.beginPath()
+            context.move(to: imagePoint(first, width: image.width, height: image.height))
+            for point in mark.points.dropFirst() {
+                context.addLine(to: imagePoint(point, width: image.width, height: image.height))
+            }
+            context.strokePath()
+        }
+    case .mask:
+        return image
+    }
+    return context.makeImage()
+}
+
+func render(_ image: CGImage, _ actions: [Action]) -> CGImage? {
+    var current = image
+    var masks: [Mark] = []
+    func flush() -> Bool {
+        guard !masks.isEmpty else { return true }
+        guard let next = masked(current, masks) else { return false }
+        current = next
+        masks = []
+        return true
+    }
+    for action in actions {
+        switch action {
+        case .mask(let mark):
+            masks.append(mark)
+        case .box, .pen:
+            guard flush(), let next = burned(current, action) else { return nil }
+            current = next
+        }
+    }
+    guard flush() else { return nil }
+    return current
 }
 
 let renderer = CIContext(options: [.cacheIntermediates: false])
@@ -90,33 +212,88 @@ func copyPNG(_ data: Data, to board: NSPasteboard = .general) -> Bool {
 
 struct Editor: View {
     let original: CGImage
+    let save: (Data) -> Void
     let close: () -> Void
-    @AppStorage("effect") private var effect = Effect.mosaic
-    @State private var regions: [Mark] = []
+    @AppStorage("tool") private var tool = Tool.mosaic
+    @AppStorage("ink") private var inkName = "red"
+    @State private var actions: [Action] = []
     @State private var preview: CGImage?
-    @GestureState private var pending = CGRect.zero
+    @State private var draftRect = CGRect.zero
+    @State private var draftPen: [CGPoint] = []
 
-    func update(_ next: [Mark]) {
-        guard let output = masked(original, next) else { NSSound.beep(); return }
+    private var currentPNG: Data? {
+        NSBitmapImageRep(cgImage: preview ?? original).representation(using: .png, properties: [:])
+    }
+
+    var ink: InkColor { inkColor(inkName) }
+    var hint: String {
+        switch tool {
+        case .mosaic: return "拖动框选打码。敏感信息用马赛克。"
+        case .blur: return "拖动框选，给这块区域加模糊。"
+        case .box: return "拖动画矩形框。"
+        case .pen: return "按住拖动，用画笔涂写。"
+        }
+    }
+
+    func commit(_ next: [Action]) {
+        guard !next.isEmpty else { preview = nil; actions = []; return }
+        guard let output = render(original, next) else { NSSound.beep(); return }
         preview = output
-        regions = next
+        actions = next
+    }
+
+    func unit(_ point: CGPoint, in size: CGSize) -> CGPoint {
+        CGPoint(x: min(max(point.x / size.width, 0), 1), y: min(max(point.y / size.height, 0), 1))
+    }
+
+    func toolButton(_ item: Tool, _ symbol: String) -> some View {
+        Button { tool = item } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 32, height: 24)
+                .foregroundStyle(tool == item ? Color.accentColor : Color.primary)
+                .background(tool == item ? Color.accentColor.opacity(0.16) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6))
+        }.buttonStyle(.plain).help(item.rawValue)
     }
 
     var body: some View {
         VStack(spacing: 14) {
-            HStack {
-                Picker("效果", selection: $effect) {
-                    Text("马赛克").tag(Effect.mosaic)
-                    Text("模糊").tag(Effect.blur)
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 165)
-                    .help("拖动框选。敏感信息建议使用马赛克。")
-                Spacer()
-                Button("撤销") { update(Array(regions.dropLast())) }
-                    .disabled(regions.isEmpty).keyboardShortcut("z")
+            HStack(spacing: 10) {
+                HStack(spacing: 2) {
+                    toolButton(.mosaic, "square.grid.3x3.fill")
+                    toolButton(.blur, "drop.halffull")
+                    toolButton(.box, "rectangle")
+                    toolButton(.pen, "pencil.tip")
+                }
+                Text(tool.rawValue).font(.callout.weight(.medium))
+                Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 8)
+                if tool == .box || tool == .pen {
+                    HStack(spacing: 5) {
+                        ForEach(inkColors, id: \.name) { item in
+                            Button { inkName = item.name } label: {
+                                Circle().fill(item.color).frame(width: 14, height: 14)
+                                    .overlay(Circle().stroke(.primary, lineWidth: item.name == ink.name ? 2 : 0.4))
+                                    .padding(2)
+                            }.buttonStyle(.plain).help(item.name)
+                        }
+                    }
+                }
+                Button("撤销") { commit(Array(actions.dropLast())) }
+                    .disabled(actions.isEmpty).keyboardShortcut("z")
+                Button("保存…") {
+                    guard let data = currentPNG else {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "无法生成 PNG 文件"
+                        alert.runModal()
+                        return
+                    }
+                    save(data)
+                }.keyboardShortcut("s")
                 Button("复制并关闭") {
-                    guard let data = NSBitmapImageRep(cgImage: preview ?? original)
-                        .representation(using: .png, properties: [:]), copyPNG(data)
-                    else { NSSound.beep(); return }
+                    guard let data = currentPNG, copyPNG(data) else { NSSound.beep(); return }
                     close()
                 }.keyboardShortcut("c").buttonStyle(.borderedProminent)
             }
@@ -127,38 +304,102 @@ struct Editor: View {
                         let size = proxy.size
                         ZStack(alignment: .topLeading) {
                             Color.clear
-                            Rectangle().fill(.regularMaterial).border(.white)
-                                .frame(width: pending.width*size.width, height: pending.height*size.height)
-                                .offset(x: pending.minX*size.width, y: pending.minY*size.height)
+                            Canvas { context, canvasSize in
+                                let line = inkLineWidth(canvasSize.width)
+                                if tool == .pen, let first = draftPen.first {
+                                    if draftPen.count == 1 {
+                                        let point = CGPoint(x: first.x * canvasSize.width, y: first.y * canvasSize.height)
+                                        let dot = CGRect(x: point.x - line / 2, y: point.y - line / 2, width: line, height: line)
+                                        context.fill(Path(ellipseIn: dot), with: .color(ink.color))
+                                    } else {
+                                        var path = Path()
+                                        path.move(to: CGPoint(x: first.x * canvasSize.width, y: first.y * canvasSize.height))
+                                        for point in draftPen.dropFirst() {
+                                            path.addLine(to: CGPoint(x: point.x * canvasSize.width, y: point.y * canvasSize.height))
+                                        }
+                                        context.stroke(path, with: .color(ink.color),
+                                                       style: StrokeStyle(lineWidth: line, lineCap: .round, lineJoin: .round))
+                                    }
+                                } else if draftRect.width > 0, draftRect.height > 0 {
+                                    var rect = CGRect(x: draftRect.minX * canvasSize.width,
+                                                      y: draftRect.minY * canvasSize.height,
+                                                      width: draftRect.width * canvasSize.width,
+                                                      height: draftRect.height * canvasSize.height)
+                                    if tool == .box {
+                                        if rect.width > line, rect.height > line {
+                                            rect = rect.insetBy(dx: line / 2, dy: line / 2)
+                                        }
+                                        context.stroke(Path(rect), with: .color(ink.color), lineWidth: line)
+                                    } else {
+                                        context.fill(Path(rect), with: .color(.white.opacity(0.28)))
+                                        context.stroke(Path(rect), with: .color(.white), lineWidth: 1)
+                                    }
+                                }
+                            }.frame(width: size.width, height: size.height).allowsHitTesting(false)
                         }.contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 1)
-                            .updating($pending) { drag, state, _ in
-                                state = selection(drag.startLocation, drag.location, in: size)
+                        .gesture(DragGesture(minimumDistance: 0)
+                            .onChanged { drag in
+                                if tool == .pen {
+                                    let point = unit(drag.location, in: size)
+                                    if let last = draftPen.last {
+                                        let dx = point.x - last.x, dy = point.y - last.y
+                                        if dx * dx + dy * dy < 0.000003 { return }
+                                    }
+                                    draftPen.append(point)
+                                } else {
+                                    draftRect = selection(drag.startLocation, drag.location, in: size)
+                                }
                             }.onEnded { drag in
-                                let rect = selection(drag.startLocation, drag.location, in: size)
-                                if !rect.isEmpty { update(regions + [Mark(rect: rect, effect: effect)]) }
+                                switch tool {
+                                case .mosaic, .blur:
+                                    let rect = selection(drag.startLocation, drag.location, in: size)
+                                    draftRect = .zero
+                                    guard rect.width > 0.004 || rect.height > 0.004 else { return }
+                                    let effect: Effect = tool == .blur ? .blur : .mosaic
+                                    commit(actions + [.mask(Mark(rect: rect, effect: effect))])
+                                case .box:
+                                    let rect = selection(drag.startLocation, drag.location, in: size)
+                                    draftRect = .zero
+                                    guard rect.width > 0.004 || rect.height > 0.004 else { return }
+                                    commit(actions + [.box(BoxMark(rect: rect, color: ink))])
+                                case .pen:
+                                    var points = draftPen
+                                    let end = unit(drag.location, in: size)
+                                    if points.last.map({ $0.x != end.x || $0.y != end.y }) ?? true { points.append(end) }
+                                    draftPen = []
+                                    guard !points.isEmpty else { return }
+                                    commit(actions + [.pen(PenMark(points: points, color: ink))])
+                                }
                             })
+                        .onContinuousHover { phase in
+                            if case .active = phase { NSCursor.crosshair.set() } else { NSCursor.arrow.set() }
+                        }
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.padding().frame(minWidth: 480, minHeight: 260)
+        }.padding().frame(minWidth: 640, minHeight: 320)
     }
 }
 
 struct Thumbnail: View {
+    static let panelWidth: CGFloat = 304
+
     let image: NSImage
     let copy: () -> Void
+    let save: () -> Void
     let edit: () -> Void
     let close: () -> Void
     var body: some View {
         VStack(spacing: 9) {
             Button(action: copy) {
                 Image(nsImage: image).resizable().scaledToFit()
-                    .frame(width: 232, height: 132).contentShape(Rectangle())
+                    .frame(width: Self.panelWidth - 24, height: 132).contentShape(Rectangle())
             }.buttonStyle(.plain).help("点击图片复制")
             HStack {
                 Button(action: copy) { Label("复制", systemImage: "doc.on.doc") }
                     .buttonStyle(.borderedProminent)
-                Button(action: edit) { Label("编辑", systemImage: "pencil") }
+                Button(action: edit) { Label("标记", systemImage: "pencil.tip") }
+                    .help("打码、框选或画笔")
+                Button(action: save) { Label("保存…", systemImage: "square.and.arrow.down") }
                 Spacer()
                 Button(action: close) { Image(systemName: "xmark.circle.fill") }
                     .buttonStyle(.plain).help("关闭")
@@ -296,6 +537,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let captureItem = NSMenuItem(title: "区域截图（快捷键不可用）", action: #selector(capture), keyEquivalent: "")
     var registration: UInt32 = 0
     var capturing = false
+    private var saving = false
     var hotkey: EventHotKeyRef?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -347,7 +589,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc func capture() {
-        guard !capturing else { return }
+        guard !capturing, !saving else { return }
         capturing = true
         panel?.orderOut(nil)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
@@ -378,11 +620,38 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func savePNG(_ data: Data) -> Bool {
+        guard !capturing, !saving else { return false }
+        saving = true
+        defer { saving = false }
+
+        let dialog = NSSavePanel()
+        dialog.title = "保存截图"
+        dialog.allowedContentTypes = [.png]
+        dialog.canCreateDirectories = true
+        let filenameDate = Date.ISO8601FormatStyle(timeSeparator: .omitted, timeZone: .current)
+            .year().month().day().time(includingFractionalSeconds: false)
+        let timestamp = Date.now.formatted(filenameDate)
+        dialog.nameFieldStringValue = "DodoLite-\(timestamp).png"
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard dialog.runModal() == .OK, let url = dialog.url else { return false }
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            let alert = NSAlert(error: error)
+            alert.runModal()
+            return false
+        }
+    }
+
     func show(_ shot: Screenshot) {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         let frame = screen.visibleFrame
-        let originX = UserDefaults.standard.bool(forKey: "previewLeft") ? frame.minX+20 : frame.maxX-276
-        let window = NSPanel(contentRect: NSRect(x: originX, y: frame.minY+20, width: 256, height: 196),
+        let width = Thumbnail.panelWidth
+        let originX = UserDefaults.standard.bool(forKey: "previewLeft") ? frame.minX+20 : frame.maxX-width-20
+        let window = NSPanel(contentRect: NSRect(x: originX, y: frame.minY+20, width: width, height: 196),
                              styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -392,6 +661,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let close = { [weak self] in self?.panel?.orderOut(nil); self?.panel = nil }
         window.contentView = NSHostingView(rootView: Thumbnail(image: shot.image, copy: {
             if copyPNG(shot.pngData) { close() } else { NSSound.beep() }
+        }, save: { [weak self] in
+            if self?.savePNG(shot.pngData) == true { close() }
         }, edit: { [weak self] in
             guard let image = NSBitmapImageRep(data: shot.pngData)?.cgImage else { NSSound.beep(); return }
             close()
@@ -406,10 +677,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let frame = screen.visibleFrame
         let window = NSWindow(contentRect: frame.insetBy(dx: frame.width*0.12, dy: frame.height*0.13),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        window.title = "DodoLite · 拖动框选打码"
+        window.title = "DodoLite · 标记"
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.contentView = NSHostingView(rootView: Editor(original: image) { [weak window] in window?.close() })
+        window.contentView = NSHostingView(rootView: Editor(original: image, save: { [weak self] data in
+            _ = self?.savePNG(data)
+        }, close: { [weak window] in window?.close() }))
         editors.append(window)
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
@@ -419,6 +692,44 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         editors.removeAll { $0 === notification.object as? NSWindow }
     }
 }
+
+func sample(_ image: CGImage, x: Int, yFromTop: Int) -> (Int, Int, Int)? {
+    guard (0..<image.width).contains(x), (0..<image.height).contains(yFromTop),
+          let context = bitmap(image), let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+    context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    let offset = yFromTop * context.bytesPerRow + x * 4
+    return (Int(pixels[offset]), Int(pixels[offset + 1]), Int(pixels[offset + 2]))
+}
+
+func isRed(_ pixel: (Int, Int, Int)?) -> Bool {
+    guard let pixel else { return false }
+    return pixel.0 > 180 && pixel.1 < 140 && pixel.2 < 140
+}
+
+func markupSelfTest() -> Bool {
+    guard let context = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+    context.setFillColor(CGColor(gray: 1, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+    guard let white = context.makeImage() else { return false }
+    let box = BoxMark(rect: CGRect(x: 0.25, y: 0.2, width: 0.5, height: 0.4), color: inkColors[0])
+    let pen = PenMark(points: [CGPoint(x: 0.1, y: 0.5), CGPoint(x: 0.9, y: 0.5)], color: inkColors[0])
+    let mosaic = Mark(rect: CGRect(x: 0.05, y: 0.05, width: 0.15, height: 0.3), effect: .mosaic)
+    guard let output = render(white, [.box(box), .pen(pen), .mask(mosaic)]),
+          let maskedPixel = sample(output, x: 20, yFromTop: 20) else {
+        fputs("markup self-test could not render\n", stderr)
+        return false
+    }
+    let redEdge = (18...22).contains { isRed(sample(output, x: 100, yFromTop: $0)) }
+    let redStroke = (47...53).contains { isRed(sample(output, x: 100, yFromTop: $0)) }
+    let changed = maskedPixel != (255, 255, 255)
+    if redEdge && redStroke && changed { return true }
+    fputs("markup self-test edge=\(redEdge) stroke=\(redStroke) mask=\(maskedPixel)\n", stderr)
+    return false
+}
+
+if CommandLine.arguments.contains("--self-test") { exit(markupSelfTest() ? 0 : 1) }
 
 let app = NSApplication.shared
 let controller = Controller()
